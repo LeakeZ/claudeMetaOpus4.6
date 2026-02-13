@@ -122,6 +122,9 @@ def meta_train(num_meta_episodes=200, num_tasks=10, length_task=50,
         
         validation_losses = []  # Accumulate across tasks
         episode_rewards = []
+
+        # Zero gradients before accumulating across tasks
+        agent.zero_meta_grads()
         
         for task_idx, task_config in enumerate(task_configs):
             # Update agent's task pointer

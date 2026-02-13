@@ -180,119 +180,115 @@ class Agent:
         # Soft update target
         self.update_network_parameters()
     
+    def zero_meta_grads(self):
+        """Zero all gradients before a new meta-episode's validation phase."""
+        self.value.optimizer.zero_grad()
+        self.actor.optimizer.zero_grad()
+        self.critic_1.optimizer.zero_grad()
+        self.critic_2.optimizer.zero_grad()
+
     def replay_val(self):
         """
-        Validation: Compute SAC losses WITHOUT applying gradients.
-        
-        Called after inner loop adaptation to measure how well
-        the adapted parameters perform on a NEW batch from the same task.
-        Returns losses that will be accumulated across tasks for
-        the meta-gradient update in OPT().
-        
-        Follows RF replay_val() exactly:
-          1. Sample from task-specific buffer region
-          2. Compute value, critic, actor losses
-          3. Return losses WITHOUT stepping optimizers
-        
+        Validation: Compute SAC losses and immediately accumulate gradients.
+
+        Uses First-Order MAML (FOMAML) approach: after inner loop adaptation
+        via replay_tra(), we compute validation losses on the adapted parameters
+        and immediately backpropagate to accumulate gradients. This avoids the
+        need to backpropagate through the inner loop optimizer steps (which
+        would require higher-order gradients and causes in-place modification
+        errors in PyTorch).
+
+        FOMAML is theoretically justified and performs comparably to full MAML
+        in practice (Nichol et al., 2018).
+
+        Gradients accumulate across tasks (no zero_grad here). OPT() averages
+        and steps all optimizers after all tasks are processed.
+
         Returns:
-            (value_loss, actor_loss, critic_loss) as tensors with grad
+            (value_loss, actor_loss, critic_loss) as float scalars for logging
         """
         # Sample from task-specific region (same indexing as replay_tra)
         state, action, reward, new_state = \
             self.memory.sample_buffer(self.batch_size, self.length_task,
                                       self.task_number, self.num_task,
                                       self.episode)
-        
+
         reward = T.tensor(reward, dtype=T.float).to(self.actor.device)
         state_ = T.tensor(new_state, dtype=T.float).to(self.actor.device)
         state = T.tensor(state, dtype=T.float).to(self.actor.device)
         action = T.tensor(action, dtype=T.float).to(self.actor.device)
-        
-        # --- Value loss (no gradient step) ---
+
+        # --- Value loss ---
         value = self.value(state).view(-1)
         value_ = self.target_value(state_).view(-1)
-        
+
         actions, log_probs = self.actor.sample_normal(state, reparameterize=False)
         log_probs = log_probs.view(-1)
         q1_new_policy = self.critic_1.forward(state, actions)
         q2_new_policy = self.critic_2.forward(state, actions)
         critic_value = T.min(q1_new_policy, q2_new_policy).view(-1)
-        
+
         value_target = critic_value - log_probs
         value_loss = 0.5 * F.mse_loss(value, value_target)
-        
-        # --- Actor loss (no gradient step) ---
+
+        # --- Actor loss ---
         actions, log_probs = self.actor.sample_normal(state, reparameterize=True)
         log_probs = log_probs.view(-1)
         q1_new_policy = self.critic_1.forward(state, actions)
         q2_new_policy = self.critic_2.forward(state, actions)
         critic_value = T.min(q1_new_policy, q2_new_policy).view(-1)
-        
+
         actor_loss = (log_probs - critic_value).mean()
-        
-        # --- Critic loss (no gradient step) ---
+
+        # --- Critic loss ---
         q_hat = self.scale * reward + self.gamma * value_
         q1_old_policy = self.critic_1.forward(state, action).view(-1)
         q2_old_policy = self.critic_2.forward(state, action).view(-1)
         critic_1_loss = 0.5 * F.mse_loss(q1_old_policy, q_hat)
         critic_2_loss = 0.5 * F.mse_loss(q2_old_policy, q_hat)
         critic_loss = critic_1_loss + critic_2_loss
-        
-        # Return losses — these retain gradient computation graph
-        return value_loss, actor_loss, critic_loss
-    
+
+        # FOMAML: immediately backprop to accumulate gradients
+        # (no zero_grad — gradients accumulate across tasks)
+        total_loss = value_loss + actor_loss + critic_loss
+        total_loss.backward()
+
+        # Return scalar values for logging only
+        return value_loss.item(), actor_loss.item(), critic_loss.item()
+
     def OPT(self, losses):
         """
-        Outer loop: Apply accumulated meta-gradients.
-        
-        This is the meta-update step. After collecting validation losses
-        from ALL tasks, we sum them and backpropagate through the entire
-        computation graph to update the meta-initialization.
-        
-        Follows RF OPT() exactly:
-          1. Sum accumulated losses across tasks
-          2. Zero all optimizers
-          3. Backpropagate meta-loss
-          4. Step all optimizers
-          5. Soft-update target network
-        
+        Outer loop: Apply accumulated meta-gradients (FOMAML).
+
+        Gradients have already been accumulated across all tasks by
+        replay_val() calls. This method averages the gradients by the
+        number of tasks, steps all optimizers, zeros gradients for the
+        next meta-episode, and soft-updates the target network.
+
         Args:
-            losses: list of (value_loss, actor_loss, critic_loss) tuples,
-                    one per task from replay_val()
+            losses: list of (value_loss, actor_loss, critic_loss) tuples
+                    (scalar values for logging only)
         """
-        # Accumulate losses across all tasks
-        meta_value_loss = T.tensor(0.0, requires_grad=True).to(self.actor.device)
-        meta_actor_loss = T.tensor(0.0, requires_grad=True).to(self.actor.device)
-        meta_critic_loss = T.tensor(0.0, requires_grad=True).to(self.actor.device)
-        
-        for (v_loss, a_loss, c_loss) in losses:
-            meta_value_loss = meta_value_loss + v_loss
-            meta_actor_loss = meta_actor_loss + a_loss
-            meta_critic_loss = meta_critic_loss + c_loss
-        
-        # Average over tasks
-        n_tasks = len(losses)
-        meta_value_loss = meta_value_loss / n_tasks
-        meta_actor_loss = meta_actor_loss / n_tasks
-        meta_critic_loss = meta_critic_loss / n_tasks
-        
-        # --- Meta-update: Value Network ---
-        self.value.optimizer.zero_grad()
-        meta_value_loss.backward(retain_graph=True)
+        n_tasks = max(len(losses), 1)
+
+        # Scale accumulated gradients by 1/n_tasks to get the average
+        for net in [self.value, self.actor, self.critic_1, self.critic_2]:
+            for p in net.parameters():
+                if p.grad is not None:
+                    p.grad.div_(n_tasks)
+
+        # Step all optimizers
         self.value.optimizer.step()
-        
-        # --- Meta-update: Actor Network ---
-        self.actor.optimizer.zero_grad()
-        meta_actor_loss.backward(retain_graph=True)
         self.actor.optimizer.step()
-        
-        # --- Meta-update: Critic Networks ---
-        self.critic_1.optimizer.zero_grad()
-        self.critic_2.optimizer.zero_grad()
-        meta_critic_loss.backward()
         self.critic_1.optimizer.step()
         self.critic_2.optimizer.step()
-        
+
+        # Zero gradients for next meta-episode
+        self.value.optimizer.zero_grad()
+        self.actor.optimizer.zero_grad()
+        self.critic_1.optimizer.zero_grad()
+        self.critic_2.optimizer.zero_grad()
+
         # Soft update target
         self.update_network_parameters()
     
