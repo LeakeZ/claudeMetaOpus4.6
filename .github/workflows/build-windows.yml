@@ -1,0 +1,51 @@
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main, 'claude/**']
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build executable
+        run: pyinstaller vlc_app.spec --noconfirm
+
+      - name: Self-test the built app
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\VLC_STAR_RIS\VLC_STAR_RIS.exe" -ArgumentList "--selftest" -Wait -PassThru
+          Get-ChildItem $env:TEMP -Filter "vlc_selftest_*" -Directory | ForEach-Object { Get-Content "$($_.FullName)\selftest.log" -Tail 20 }
+          if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
+
+      - name: Package
+        shell: pwsh
+        run: Compress-Archive -Path dist\VLC_STAR_RIS -DestinationPath VLC_STAR_RIS_Windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VLC_STAR_RIS_Windows
+          path: VLC_STAR_RIS_Windows.zip
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: VLC_STAR_RIS_Windows.zip
