@@ -76,7 +76,7 @@ class Agent:
     
     def choose_action(self, observation):
         """Select action from current policy. Matches RF interface."""
-        state = T.Tensor([observation]).to(self.actor.device)
+        state = T.as_tensor(np.asarray(observation, dtype=np.float32)[None]).to(self.actor.device)
         actions, _ = self.actor.sample_normal(state, reparameterize=False)
         return actions.cpu().detach().numpy()[0]
     

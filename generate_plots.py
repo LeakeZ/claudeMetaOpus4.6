@@ -373,7 +373,7 @@ def plot_ris_configuration():
     num_ris = int(data['num_ris'])
 
     fig = plt.figure(figsize=(DCOL_W, 3.5))
-    gs = GridSpec(1, 3, width_ratios=[1, 1, 1], wspace=0.35)
+    gs = fig.add_gridspec(1, 3)
 
     # (a) Average RIS coefficients per element
     ax = fig.add_subplot(gs[0])
@@ -586,8 +586,9 @@ def plot_paper_summary():
     Combined 2x3 summary figure suitable for the main body of the paper.
     Includes: convergence, adaptation, baselines, Pareto, illumination, CDF.
     """
-    fig = plt.figure(figsize=(DCOL_W, 6.5))
-    gs = GridSpec(2, 3, hspace=0.45, wspace=0.40)
+    # Constrained layout keeps titles, labels and colorbars from overlapping
+    fig = plt.figure(figsize=(DCOL_W, 5.6), layout='constrained')
+    gs = fig.add_gridspec(2, 3)
 
     # (a) Meta-training convergence
     data = np.load(f'{RESULTS_DIR}/meta_training.npz', allow_pickle=True)
@@ -653,7 +654,7 @@ def plot_paper_summary():
                marker='*', s=100, c='white', edgecolors='black', linewidths=0.8)
     ax.set_xlabel('x (m)')
     ax.set_ylabel('y (m)')
-    ax.set_title('(e) Illumination Distribution')
+    ax.set_title('(e) Illumination (lux)')
     ax.set_aspect('equal')
 
     # (f) Positioning CDF
@@ -680,7 +681,8 @@ def plot_paper_summary():
 # =============================================================================
 # Main
 # =============================================================================
-if __name__ == "__main__":
+def generate_all():
+    """Generate every figure whose input data exists. Returns (generated, failed)."""
     print("=" * 70)
     print("Generating Publication-Quality Plots for VLC-STAR-RIS Meta-DRL Paper")
     print("=" * 70)
@@ -722,7 +724,9 @@ if __name__ == "__main__":
                         'illumination_heatmap.npz', 'positioning_cdf.npz']
     if all(os.path.exists(f'{RESULTS_DIR}/{f}') for f in required_summary):
         try:
-            plot_paper_summary()
+            with plt.rc_context({'axes.titlesize': 9, 'axes.labelsize': 9,
+                                 'xtick.labelsize': 8, 'ytick.labelsize': 8}):
+                plot_paper_summary()
             plots_generated += 1
         except Exception as e:
             print(f"  [FAIL] Paper summary: {e}")
@@ -732,5 +736,10 @@ if __name__ == "__main__":
 
     print(f"\n{'=' * 70}")
     print(f"Plots generated: {plots_generated}, Failed/Skipped: {plots_failed}")
-    print(f"Output directory: {PLOTS_DIR}/")
+    print(f"Output directory: {os.path.abspath(PLOTS_DIR)}")
     print(f"{'=' * 70}")
+    return plots_generated, plots_failed
+
+
+if __name__ == "__main__":
+    generate_all()

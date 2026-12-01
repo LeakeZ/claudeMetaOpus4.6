@@ -791,127 +791,90 @@ def collect_task_diversity_data():
 
 
 # =============================================================================
-# Main Integration Test Runner
+# Pipeline Runner (used by the CLI below and by the desktop app)
 # =============================================================================
-if __name__ == "__main__":
-    print("=" * 70)
-    print("VLC-STAR-RIS Meta-DRL Integration Test Suite")
-    print("=" * 70)
+PRESETS = {
+    'quick': dict(num_meta_episodes=10, num_tasks=3, inner_updates=2),
+    'standard': dict(num_meta_episodes=40, num_tasks=5, inner_updates=3),
+    'full': dict(num_meta_episodes=200, num_tasks=10, inner_updates=5),
+}
 
-    os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
+
+class PipelineCancelled(Exception):
+    pass
+
+
+def run_pipeline(num_meta_episodes=40, num_tasks=5, inner_updates=3,
+                 on_step=None, should_stop=None):
+    """Run every test/data-collection step. Returns (passed, failed).
+
+    on_step(index, total, name) is called before each step;
+    should_stop() is polled between steps to allow cancellation.
+    """
     ensure_dirs()
+    state = {'agent': None}
 
+    def train():
+        state['agent'], _ = run_meta_training(
+            num_meta_episodes=num_meta_episodes, num_tasks=num_tasks,
+            length_task=50, inner_updates=inner_updates, num_collect_steps=50)
+
+    def with_agent(fn):
+        def step():
+            if state['agent'] is None:
+                raise RuntimeError("skipped: meta-training did not produce an agent")
+            fn(state['agent'])
+        return step
+
+    steps = [
+        ('Physics validation', test_physics),
+        ('Environment validation', test_environment),
+        ('Agent validation', test_agent),
+        ('Meta-training', train),
+        ('Adaptation test', with_agent(run_adaptation_test)),
+        ('Baseline comparison', with_agent(run_baseline_comparisons)),
+        ('Pareto sweep', with_agent(run_pareto_sweep)),
+        ('Positioning CDF', with_agent(collect_positioning_cdf)),
+        ('RIS & channel data', with_agent(collect_ris_and_channel_data)),
+        ('Illumination heatmap', collect_illumination_data),
+        ('Task diversity', collect_task_diversity_data),
+    ]
+
+    passed = failed = 0
     t_total = time.time()
-    passed = 0
-    failed = 0
-
-    # Phase 1: Component tests
-    try:
-        test_physics()
-        passed += 1
-    except Exception as e:
-        print(f"  [FAIL] Physics test: {e}")
-        import traceback; traceback.print_exc()
-        failed += 1
-
-    try:
-        test_environment()
-        passed += 1
-    except Exception as e:
-        print(f"  [FAIL] Environment test: {e}")
-        import traceback; traceback.print_exc()
-        failed += 1
-
-    try:
-        test_agent()
-        passed += 1
-    except Exception as e:
-        print(f"  [FAIL] Agent test: {e}")
-        import traceback; traceback.print_exc()
-        failed += 1
-
-    # Phase 2: Meta-training (produces trained agent)
-    try:
-        agent, task_gen = run_meta_training(
-            num_meta_episodes=40,
-            num_tasks=5,
-            length_task=50,
-            inner_updates=3,
-            num_collect_steps=50,
-        )
-        passed += 1
-    except Exception as e:
-        print(f"  [FAIL] Meta-training: {e}")
-        import traceback; traceback.print_exc()
-        failed += 1
-        agent = None
-
-    if agent is not None:
-        # Phase 3: Evaluation tests (require trained agent)
+    for i, (name, fn) in enumerate(steps):
+        if should_stop is not None and should_stop():
+            raise PipelineCancelled()
+        if on_step is not None:
+            on_step(i, len(steps), name)
         try:
-            run_adaptation_test(agent)
+            fn()
             passed += 1
         except Exception as e:
-            print(f"  [FAIL] Adaptation test: {e}")
+            print(f"  [FAIL] {name}: {e}")
             import traceback; traceback.print_exc()
             failed += 1
 
-        try:
-            run_baseline_comparisons(agent)
-            passed += 1
-        except Exception as e:
-            print(f"  [FAIL] Baseline comparison: {e}")
-            import traceback; traceback.print_exc()
-            failed += 1
-
-        try:
-            run_pareto_sweep(agent)
-            passed += 1
-        except Exception as e:
-            print(f"  [FAIL] Pareto sweep: {e}")
-            import traceback; traceback.print_exc()
-            failed += 1
-
-        try:
-            collect_positioning_cdf(agent)
-            passed += 1
-        except Exception as e:
-            print(f"  [FAIL] Positioning CDF: {e}")
-            import traceback; traceback.print_exc()
-            failed += 1
-
-        try:
-            collect_ris_and_channel_data(agent)
-            passed += 1
-        except Exception as e:
-            print(f"  [FAIL] RIS/Channel data: {e}")
-            import traceback; traceback.print_exc()
-            failed += 1
-
-    # Phase 4: Independent data collection
-    try:
-        collect_illumination_data()
-        passed += 1
-    except Exception as e:
-        print(f"  [FAIL] Illumination data: {e}")
-        import traceback; traceback.print_exc()
-        failed += 1
-
-    try:
-        collect_task_diversity_data()
-        passed += 1
-    except Exception as e:
-        print(f"  [FAIL] Task diversity: {e}")
-        import traceback; traceback.print_exc()
-        failed += 1
-
-    # Summary
-    total_time = time.time() - t_total
     print("\n" + "=" * 70)
-    print(f"INTEGRATION TEST SUMMARY")
-    print(f"=" * 70)
+    print("INTEGRATION TEST SUMMARY")
+    print("=" * 70)
     print(f"  Passed: {passed}/{passed + failed}")
     print(f"  Failed: {failed}/{passed + failed}")
-    print(f"  Total time: {total_time:.0f}s")
-    print(f"  Results saved in: results/")
+    print(f"  Total time: {time.time() - t_total:.0f}s")
+    print(f"  Results saved in: {os.path.abspath('results')}")
     print("=" * 70)
+    return passed, failed
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="VLC-STAR-RIS Meta-DRL integration test")
+    parser.add_argument('--preset', choices=PRESETS, default='standard')
+    args = parser.parse_args()
+
+    os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
+    print("=" * 70)
+    print(f"VLC-STAR-RIS Meta-DRL Integration Test Suite (preset: {args.preset})")
+    print("=" * 70)
+    _, n_failed = run_pipeline(**PRESETS[args.preset])
+    sys.exit(1 if n_failed else 0)
